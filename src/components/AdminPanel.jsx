@@ -26,6 +26,9 @@ import {
   Loader2,
   Lock,
   Settings,
+  Copy,
+  Link2,
+  Palette,
 } from 'lucide-react';
 import {
   supabase,
@@ -47,9 +50,14 @@ import {
   generateCouponCode,
   getProductVariants,
   getProductSizes,
+  isVariantAvailable,
+  resolveOrderCouponPct,
   calculateOrderSummary,
   buildQuoteWhatsAppMessage,
   buildReviewWhatsAppMessage,
+  buildVariantChangeWhatsAppMessage,
+  buildOutOfStockLinkWhatsAppMessage,
+  buildRemovedItemWhatsAppMessage,
 } from '../lib/helpers.js';
 import { BrandLogo, ShoeImage, InstagramIcon } from './BrandLogo.jsx';
 
@@ -63,6 +71,7 @@ function AdminProductCard({
   onUnpublish,
   onDeleteProduct,
   onMoveVariant,
+  onToggleVariantAvailability,
   showToast,
 }) {
   const [name, setName] = useState(product.name || '');
@@ -84,6 +93,8 @@ function AdminProductCard({
   }, [product]);
 
   const variants = getProductVariants(product);
+  const allVariantsUnavailable =
+    variants.length > 0 && variants.every((v) => !isVariantAvailable(v));
   const numericPrice = price === '' || price === null ? null : Number(price);
   const hasValidPrice = numericPrice !== null && numericPrice > 0;
   const isPublished = Boolean(product.published);
@@ -177,25 +188,44 @@ function AdminProductCard({
               {variants.map((v, idx) => {
                 const vid = v.id || String(idx);
                 const isMoving = movingVariantId === vid;
+                const available = isVariantAvailable(v);
                 return (
                   <div
                     key={vid}
-                    className="flex items-center gap-2 bg-[#F5F5F7] rounded-xl px-2.5 py-1.5 text-xs"
+                    className={`flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs ${
+                      available ? 'bg-[#F5F5F7]' : 'bg-amber-50/70 border border-amber-200/70'
+                    }`}
                   >
                     <div className="w-7 h-7 rounded-lg bg-white overflow-hidden shrink-0 flex items-center justify-center">
                       <ShoeImage
                         src={v.imageUrl}
                         alt={v.colorName}
-                        className="w-full h-full object-contain"
+                        className={`w-full h-full object-contain ${available ? '' : 'opacity-50'}`}
                       />
                     </div>
                     <span
                       className="w-3.5 h-3.5 rounded-full border border-neutral-300 shrink-0"
                       style={{ backgroundColor: v.colorHex || '#18181B' }}
                     />
-                    <span className="font-semibold text-neutral-800 truncate flex-1">
+                    <span
+                      className={`font-semibold truncate flex-1 ${
+                        available ? 'text-neutral-800' : 'line-through text-neutral-400'
+                      }`}
+                    >
                       {v.colorName}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => onToggleVariantAvailability(product.id, idx)}
+                      title="Cambiar disponibilidad en tienda"
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold transition-colors shrink-0 ${
+                        available
+                          ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
+                          : 'bg-red-100 text-red-700 hover:bg-red-200'
+                      }`}
+                    >
+                      {available ? 'Disponible' : 'Agotado'}
+                    </button>
                     {allProducts.length > 1 && (
                       <button
                         type="button"
@@ -210,6 +240,22 @@ function AdminProductCard({
                 );
               })}
             </div>
+
+            {allVariantsUnavailable && isPublished && (
+              <div className="mt-2 p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-[11px] text-amber-950 space-y-1.5">
+                <p className="font-bold flex items-center gap-1">
+                  <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                  Todos los colores están agotados
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onUnpublish(product.id, buildUpdatedFields())}
+                  className="w-full py-1.5 rounded-lg bg-amber-900 hover:bg-amber-950 text-white font-bold text-[11px]"
+                >
+                  Ocultar modelo de la tienda
+                </button>
+              </div>
+            )}
 
             {movingVariantId && (
               <div className="mt-2 p-2.5 rounded-xl bg-amber-50 border border-amber-200 space-y-1.5">
@@ -516,6 +562,18 @@ export default function AdminPanel({
   const [quoteInputs, setQuoteInputs] = useState({});
   const [quoteSyncCatalog, setQuoteSyncCatalog] = useState({});
   const [busyOrderId, setBusyOrderId] = useState(null);
+
+  // Escenarios de agotados / edición en pedidos
+  const [variantEditor, setVariantEditor] = useState(null);
+  // { orderId, itemIndex, selectedVariantIdx, selectedSize, markOldColorUnavailable, removeOldSize }
+  const [variantChangeFeedback, setVariantChangeFeedback] = useState({});
+  // { [orderId]: { oldItem, newItem } }
+  const [outOfStockModal, setOutOfStockModal] = useState(null);
+  // { order, itemIndex, hideProduct, generatedUrl }
+  const [removeItemModal, setRemoveItemModal] = useState(null);
+  // { order, itemIndex }
+  const [removedItemFeedback, setRemovedItemFeedback] = useState({});
+  // { [orderId]: removedItem }
 
   // Configuración store_settings
   const [settingsForm, setSettingsForm] = useState({ ...DEFAULT_SETTINGS, ...settings });
@@ -932,6 +990,43 @@ export default function AdminPanel({
     }
   };
 
+  const handleToggleVariantAvailability = async (productId, variantIndex) => {
+    const prod = products.find((p) => p.id === productId);
+    if (!prod) return;
+    const variants = getProductVariants(prod);
+    const target = variants[variantIndex];
+    if (!target) return;
+
+    const nextAvailable = !isVariantAvailable(target);
+    const nextVariants = variants.map((v, idx) =>
+      idx === variantIndex ? { ...v, available: nextAvailable } : v
+    );
+
+    try {
+      const { data, error } = await supabase
+        .from('products')
+        .update({ variants: nextVariants })
+        .eq('id', productId)
+        .select()
+        .single();
+      if (error) throw error;
+      setProducts((prev) => prev.map((p) => (p.id === productId ? data : p)));
+
+      const allExhausted = nextVariants.length > 0 && nextVariants.every((v) => !isVariantAvailable(v));
+      if (allExhausted) {
+        showToast('Todos los colores quedaron agotados · Considera ocultar este modelo');
+      } else {
+        showToast(
+          nextAvailable
+            ? `Color "${target.colorName}" reactivado`
+            : `Color "${target.colorName}" marcado como agotado`
+        );
+      }
+    } catch {
+      showToast('No se pudo actualizar la disponibilidad del color');
+    }
+  };
+
   // --- Pedidos WhatsApp ---
   const filteredOrders = useMemo(() => {
     const q = normalizeText(orderSearchQuery);
@@ -1065,11 +1160,26 @@ export default function AdminPanel({
       return;
     }
 
+    if (nextStatus === 'cancelado') {
+      if (
+        !window.confirm(
+          `¿Seguro que deseas cancelar el pedido ${formatOrderId(order.id)}? Esta acción no afectará las métricas.`
+        )
+      ) {
+        return;
+      }
+    }
+
     setBusyOrderId(order.id);
     try {
+      const updatePayload =
+        nextStatus === 'cancelado'
+          ? { status: 'cancelado', edit_token: null }
+          : { status: nextStatus };
+
       const { data, error } = await supabase
         .from('orders')
-        .update({ status: nextStatus })
+        .update(updatePayload)
         .eq('id', order.id)
         .select()
         .single();
@@ -1085,6 +1195,248 @@ export default function AdminPanel({
     } finally {
       setBusyOrderId(null);
     }
+  };
+
+  // --- ESCENARIO 1: Cambiar color / talla ---
+  const openVariantEditor = (order, itemIndex) => {
+    const item = order.items?.[itemIndex];
+    if (!item) return;
+    const prod = products.find((p) => p.id === item.productId);
+    const variants = getProductVariants(prod);
+    const curVarIdx = variants.findIndex(
+      (v) => normalizeText(v.colorName) === normalizeText(item.colorName)
+    );
+    const altVarIdx = variants.findIndex(
+      (v, idx) => idx !== curVarIdx && isVariantAvailable(v)
+    );
+
+    setVariantEditor({
+      orderId: order.id,
+      itemIndex,
+      selectedVariantIdx: altVarIdx >= 0 ? altVarIdx : Math.max(0, curVarIdx),
+      selectedSize: String(item.size || ''),
+      markOldColorUnavailable: false,
+      removeOldSize: false,
+    });
+  };
+
+  const handleSaveVariantChange = async (order) => {
+    if (!variantEditor || variantEditor.orderId !== order.id) return;
+    const items = Array.isArray(order.items) ? [...order.items] : [];
+    const oldItem = items[variantEditor.itemIndex];
+    if (!oldItem) return;
+
+    const prod = products.find((p) => p.id === oldItem.productId);
+    const variants = getProductVariants(prod);
+    const chosenVariant = variants[variantEditor.selectedVariantIdx];
+
+    const newItem = {
+      ...oldItem,
+      colorName: chosenVariant ? chosenVariant.colorName : oldItem.colorName,
+      colorHex: chosenVariant ? chosenVariant.colorHex : oldItem.colorHex,
+      imageUrl: chosenVariant ? chosenVariant.imageUrl : oldItem.imageUrl,
+      size: String(variantEditor.selectedSize || oldItem.size),
+    };
+
+    items[variantEditor.itemIndex] = newItem;
+    const couponPct = resolveOrderCouponPct(order, settings);
+    const summary = calculateOrderSummary(items, settings, couponPct);
+
+    setBusyOrderId(order.id);
+    try {
+      const { data: updatedOrder, error: orderErr } = await supabase
+        .from('orders')
+        .update({
+          items,
+          subtotal: summary.subtotal,
+          multi_discount: summary.multi_discount,
+          coupon_discount: summary.coupon_discount,
+          total: summary.total,
+          has_unquoted_items: summary.has_unquoted_items,
+        })
+        .eq('id', order.id)
+        .select()
+        .single();
+      if (orderErr) throw orderErr;
+
+      setOrders((prev) => prev.map((o) => (o.id === order.id ? updatedOrder : o)));
+
+      if (prod && (variantEditor.markOldColorUnavailable || variantEditor.removeOldSize)) {
+        const productPatch = {};
+        let nextVariants = variants;
+        if (variantEditor.markOldColorUnavailable) {
+          nextVariants = variants.map((v) =>
+            normalizeText(v.colorName) === normalizeText(oldItem.colorName)
+              ? { ...v, available: false }
+              : v
+          );
+          productPatch.variants = nextVariants;
+        }
+        if (variantEditor.removeOldSize) {
+          productPatch.sizes = getProductSizes(prod).filter(
+            (sz) => String(sz) !== String(oldItem.size)
+          );
+        }
+
+        const { data: updatedProd, error: prodErr } = await supabase
+          .from('products')
+          .update(productPatch)
+          .eq('id', prod.id)
+          .select()
+          .single();
+
+        if (!prodErr && updatedProd) {
+          setProducts((prev) => prev.map((p) => (p.id === prod.id ? updatedProd : p)));
+          if (
+            nextVariants.length > 0 &&
+            nextVariants.every((v) => !isVariantAvailable(v))
+          ) {
+            showToast('Cambio guardado. ¡Alerta! Todos los colores quedaron agotados: considera ocultar el modelo.');
+          }
+        }
+      }
+
+      setVariantChangeFeedback((prev) => ({
+        ...prev,
+        [order.id]: { oldItem, newItem },
+      }));
+      setVariantEditor(null);
+      showToast('Cambio guardado en el pedido');
+    } catch {
+      showToast('No se pudo guardar el cambio de color/talla');
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
+  // --- ESCENARIO 2: Modelo agotado -> Link de edición al cliente ---
+  const handleConfirmOutOfStockLink = async () => {
+    if (!outOfStockModal) return;
+    const { order, itemIndex, hideProduct } = outOfStockModal;
+    const items = Array.isArray(order.items) ? [...order.items] : [];
+    const targetItem = items[itemIndex];
+    if (!targetItem) return;
+
+    const token = crypto.randomUUID();
+    items[itemIndex] = { ...targetItem, outOfStock: true };
+
+    setBusyOrderId(order.id);
+    try {
+      const { data: updatedOrder, error: orderErr } = await supabase
+        .from('orders')
+        .update({ edit_token: token, items })
+        .eq('id', order.id)
+        .select()
+        .single();
+      if (orderErr) throw orderErr;
+
+      setOrders((prev) => prev.map((o) => (o.id === order.id ? updatedOrder : o)));
+
+      if (hideProduct && targetItem.productId) {
+        const { data: updatedProd, error: prodErr } = await supabase
+          .from('products')
+          .update({ published: false })
+          .eq('id', targetItem.productId)
+          .select()
+          .single();
+        if (!prodErr && updatedProd) {
+          setProducts((prev) =>
+            prev.map((p) => (p.id === targetItem.productId ? updatedProd : p))
+          );
+        }
+      }
+
+      const generatedUrl = `${window.location.origin}/?editarPedido=${encodeURIComponent(
+        order.id
+      )}&token=${encodeURIComponent(token)}`;
+
+      setOutOfStockModal((prev) =>
+        prev ? { ...prev, order: updatedOrder, generatedUrl } : null
+      );
+      showToast('Enlace de actualización generado');
+    } catch {
+      showToast('No se pudo generar el enlace de cambio');
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
+  // --- ESCENARIO 3: Quitar par del pedido ---
+  const handleConfirmRemoveItem = async () => {
+    if (!removeItemModal) return;
+    const { order, itemIndex } = removeItemModal;
+    const items = Array.isArray(order.items) ? [...order.items] : [];
+    const removedItem = items[itemIndex];
+    if (!removedItem) return;
+
+    // Si era el último par del pedido, pasar directamente a cancelado
+    if (items.length <= 1) {
+      setBusyOrderId(order.id);
+      try {
+        const { data, error } = await supabase
+          .from('orders')
+          .update({ status: 'cancelado', edit_token: null })
+          .eq('id', order.id)
+          .select()
+          .single();
+        if (error) throw error;
+        setOrders((prev) => prev.map((o) => (o.id === order.id ? data : o)));
+        setRemoveItemModal(null);
+        showToast(`Pedido ${formatOrderId(order.id)} cancelado al quitar el último par`);
+      } catch {
+        showToast('No se pudo cancelar el pedido');
+      } finally {
+        setBusyOrderId(null);
+      }
+      return;
+    }
+
+    const remainingItems = items.filter((_, idx) => idx !== itemIndex);
+    const couponPct = resolveOrderCouponPct(order, settings);
+    const summary = calculateOrderSummary(remainingItems, settings, couponPct);
+    const nextStatus =
+      order.status === 'por_cotizar' && !summary.has_unquoted_items
+        ? 'por_confirmar'
+        : order.status;
+
+    setBusyOrderId(order.id);
+    try {
+      const { data: updatedOrder, error } = await supabase
+        .from('orders')
+        .update({
+          items: remainingItems,
+          subtotal: summary.subtotal,
+          multi_discount: summary.multi_discount,
+          coupon_discount: summary.coupon_discount,
+          total: summary.total,
+          has_unquoted_items: summary.has_unquoted_items,
+          status: nextStatus,
+        })
+        .eq('id', order.id)
+        .select()
+        .single();
+      if (error) throw error;
+
+      setOrders((prev) => prev.map((o) => (o.id === order.id ? updatedOrder : o)));
+      setRemovedItemFeedback((prev) => ({
+        ...prev,
+        [order.id]: removedItem,
+      }));
+      setRemoveItemModal(null);
+      showToast('Par eliminado y totales recalculados');
+    } catch {
+      showToast('No se pudo quitar el par del pedido');
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
+  const openWhatsAppWithText = (order, msg) => {
+    const phoneDigits = String(order.customer_phone || '').replace(/\D/g, '');
+    const waUrl = phoneDigits
+      ? `https://wa.me/${phoneDigits}?text=${encodeURIComponent(msg)}`
+      : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+    window.open(waUrl, '_blank', 'noopener,noreferrer');
   };
 
   const handleSendReviewCoupon = async (order) => {
@@ -1486,6 +1838,7 @@ export default function AdminPanel({
                     onUnpublish={handleUnpublishProduct}
                     onDeleteProduct={handleDeleteProduct}
                     onMoveVariant={handleMoveVariant}
+                    onToggleVariantAvailability={handleToggleVariantAvailability}
                     showToast={showToast}
                   />
                 ))}
@@ -1590,6 +1943,10 @@ export default function AdminPanel({
                   const isEditingName = editingOrderNameId === order.id;
                   const items = Array.isArray(order.items) ? order.items : [];
                   const isBusy = busyOrderId === order.id;
+                  const isEditableOrder =
+                    order.status !== 'cobrado' && order.status !== 'cancelado';
+                  const changeFeedback = variantChangeFeedback[order.id];
+                  const removedFeedback = removedItemFeedback[order.id];
 
                   return (
                     <div
@@ -1679,12 +2036,24 @@ export default function AdminPanel({
                             const inputKey = `${order.id}-${idx}`;
                             const inputVal = quoteInputs[inputKey] ?? '';
                             const syncCatalog = quoteSyncCatalog[inputKey] !== false;
+                            const isEditingVariantHere =
+                              isEditableOrder &&
+                              variantEditor?.orderId === order.id &&
+                              variantEditor?.itemIndex === idx;
+                            const itemProd = products.find((p) => p.id === item.productId);
+                            const itemProdVariants = getProductVariants(itemProd);
+                            const itemProdSizes =
+                              getProductSizes(itemProd).length > 0
+                                ? getProductSizes(itemProd)
+                                : ALL_SIZES;
 
                             return (
                               <div
                                 key={inputKey}
                                 className={`rounded-2xl p-2.5 ${
-                                  isUnpriced
+                                  item.outOfStock
+                                    ? 'bg-red-50/80 border border-red-200'
+                                    : isUnpriced
                                     ? 'bg-amber-50/90 border border-amber-300'
                                     : 'bg-[#F5F5F7]'
                                 }`}
@@ -1698,9 +2067,16 @@ export default function AdminPanel({
                                     />
                                   </div>
                                   <div className="min-w-0 flex-1 text-xs">
-                                    <p className="font-bold text-neutral-900 truncate">
-                                      {item.name}
-                                    </p>
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <p className="font-bold text-neutral-900 truncate">
+                                        {item.name}
+                                      </p>
+                                      {item.outOfStock && (
+                                        <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-[10px] font-bold">
+                                          Agotado (Link enviado)
+                                        </span>
+                                      )}
+                                    </div>
                                     <p className="text-neutral-500">
                                       {item.colorName} · Talla {item.size} · Cant: {item.qty}
                                     </p>
@@ -1716,7 +2092,166 @@ export default function AdminPanel({
                                   )}
                                 </div>
 
-                                {isUnpriced && order.status !== 'cancelado' && (
+                                {/* Acciones rápidas por ítem (bloqueadas si cobrado o cancelado) */}
+                                {isEditableOrder && (
+                                  <div className="mt-2 pt-2 border-t border-neutral-200/60 flex flex-wrap items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() =>
+                                        isEditingVariantHere
+                                          ? setVariantEditor(null)
+                                          : openVariantEditor(order, idx)
+                                      }
+                                      className="px-2.5 py-1 rounded-lg bg-white hover:bg-neutral-100 border border-neutral-200 text-[11px] font-bold text-neutral-800 inline-flex items-center gap-1"
+                                    >
+                                      <Palette className="w-3 h-3" />
+                                      Cambiar color / talla
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() =>
+                                        setOutOfStockModal({
+                                          order,
+                                          itemIndex: idx,
+                                          hideProduct: true,
+                                          generatedUrl: null,
+                                        })
+                                      }
+                                      className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-[11px] font-bold text-amber-900 inline-flex items-center gap-1"
+                                    >
+                                      <Link2 className="w-3 h-3" />
+                                      Modelo agotado (Enviar link al cliente)
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => setRemoveItemModal({ order, itemIndex: idx })}
+                                      className="px-2.5 py-1 rounded-lg bg-white hover:bg-red-50 border border-neutral-200 hover:border-red-200 text-[11px] font-bold text-neutral-600 hover:text-red-700 inline-flex items-center gap-1"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      Quitar par
+                                    </button>
+                                  </div>
+                                )}
+
+                                {/* Mini editor inline Escenario 1 */}
+                                {isEditingVariantHere && (
+                                  <div className="mt-2.5 p-3 rounded-xl bg-white border border-neutral-300 space-y-2.5 text-xs">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                      <div>
+                                        <label className="block text-[10px] font-bold uppercase text-neutral-500 mb-1">
+                                          Nuevo color disponible
+                                        </label>
+                                        {itemProdVariants.length > 0 ? (
+                                          <select
+                                            value={variantEditor.selectedVariantIdx}
+                                            onChange={(e) =>
+                                              setVariantEditor((prev) => ({
+                                                ...prev,
+                                                selectedVariantIdx: Number(e.target.value),
+                                              }))
+                                            }
+                                            className="w-full bg-[#F5F5F7] rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none"
+                                          >
+                                            {itemProdVariants.map((v, vIdx) => (
+                                              <option key={v.id || vIdx} value={vIdx}>
+                                                {v.colorName}
+                                                {isVariantAvailable(v) ? '' : ' (Agotado)'}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        ) : (
+                                          <p className="text-[11px] text-neutral-500">
+                                            Sin otras variantes registradas
+                                          </p>
+                                        )}
+                                      </div>
+
+                                      <div>
+                                        <label className="block text-[10px] font-bold uppercase text-neutral-500 mb-1">
+                                          Nueva talla (CO)
+                                        </label>
+                                        <select
+                                          value={variantEditor.selectedSize}
+                                          onChange={(e) =>
+                                            setVariantEditor((prev) => ({
+                                              ...prev,
+                                              selectedSize: e.target.value,
+                                            }))
+                                          }
+                                          className="w-full bg-[#F5F5F7] rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none"
+                                        >
+                                          {itemProdSizes.map((sz) => (
+                                            <option key={sz} value={sz}>
+                                              Talla {sz}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </div>
+                                    </div>
+
+                                    {itemProd && (
+                                      <div className="space-y-1.5 pt-1 text-[11px] text-neutral-700">
+                                        <label className="flex items-center gap-2 cursor-pointer">
+                                          <input
+                                            type="checkbox"
+                                            checked={variantEditor.markOldColorUnavailable}
+                                            onChange={(e) =>
+                                              setVariantEditor((prev) => ({
+                                                ...prev,
+                                                markOldColorUnavailable: e.target.checked,
+                                              }))
+                                            }
+                                            className="accent-neutral-950 w-3.5 h-3.5 rounded"
+                                          />
+                                          <span>
+                                            Marcar el color anterior (&quot;{item.colorName}&quot;)
+                                            como NO disponible en la tienda
+                                          </span>
+                                        </label>
+                                        <label className="flex items-center gap-2 cursor-pointer">
+                                          <input
+                                            type="checkbox"
+                                            checked={variantEditor.removeOldSize}
+                                            onChange={(e) =>
+                                              setVariantEditor((prev) => ({
+                                                ...prev,
+                                                removeOldSize: e.target.checked,
+                                              }))
+                                            }
+                                            className="accent-neutral-950 w-3.5 h-3.5 rounded"
+                                          />
+                                          <span>
+                                            Quitar la talla anterior (&quot;{item.size}&quot;) del
+                                            catálogo
+                                          </span>
+                                        </label>
+                                      </div>
+                                    )}
+
+                                    <div className="flex justify-end gap-2 pt-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => setVariantEditor(null)}
+                                        className="px-3 py-1.5 rounded-lg bg-neutral-100 text-neutral-700 text-[11px] font-bold"
+                                      >
+                                        Cancelar
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => handleSaveVariantChange(order)}
+                                        className="px-3 py-1.5 rounded-lg bg-neutral-950 text-white text-[11px] font-bold"
+                                      >
+                                        Guardar cambio
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {isUnpriced && isEditableOrder && (
                                   <div className="mt-2.5 pt-2.5 border-t border-amber-200/90 space-y-2">
                                     <div className="flex flex-wrap items-center gap-2">
                                       <div className="relative flex-1 min-w-[140px]">
@@ -1795,6 +2330,67 @@ export default function AdminPanel({
                             Cupón {order.coupon_code}: -{formatCOP(order.coupon_discount)}
                           </p>
                         )}
+
+                        {/* Botones de notificación rápida tras cambios (Escenarios 1, 2, 3) */}
+                        {isEditableOrder && (changeFeedback || removedFeedback || order.edit_token) && (
+                          <div className="mt-2.5 flex flex-wrap gap-2">
+                            {changeFeedback && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openWhatsAppWithText(
+                                    order,
+                                    buildVariantChangeWhatsAppMessage({
+                                      order,
+                                      oldItem: changeFeedback.oldItem,
+                                      newItem: changeFeedback.newItem,
+                                      settings,
+                                    })
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white text-[11px] font-bold inline-flex items-center gap-1.5"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5" />
+                                Enviar cambio por WhatsApp
+                              </button>
+                            )}
+                            {removedFeedback && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openWhatsAppWithText(
+                                    order,
+                                    buildRemovedItemWhatsAppMessage({
+                                      order,
+                                      removedItem: removedFeedback,
+                                      settings,
+                                    })
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white text-[11px] font-bold inline-flex items-center gap-1.5"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5" />
+                                Notificar nuevo total por WhatsApp
+                              </button>
+                            )}
+                            {order.edit_token && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const url = `${window.location.origin}/?editarPedido=${encodeURIComponent(
+                                    order.id
+                                  )}&token=${encodeURIComponent(order.edit_token)}`;
+                                  navigator.clipboard?.writeText(url);
+                                  showToast('Link de edición copiado al portapapeles');
+                                }}
+                                className="px-3 py-1.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 text-[11px] font-bold inline-flex items-center gap-1.5"
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                                Copiar link de cambio activo
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       {/* Acciones de flujo de estado */}
@@ -1811,7 +2407,7 @@ export default function AdminPanel({
                               onClick={() => handleUpdateOrderStatus(order, 'cancelado')}
                               className="py-1.5 px-3 bg-neutral-100 hover:bg-red-50 hover:text-red-600 text-neutral-600 text-xs font-semibold rounded-xl shrink-0"
                             >
-                              Cancelar
+                              Cancelar pedido
                             </button>
                           </div>
                         )}
@@ -1842,7 +2438,7 @@ export default function AdminPanel({
                               onClick={() => handleUpdateOrderStatus(order, 'cancelado')}
                               className="py-2.5 px-3 bg-neutral-100 hover:bg-red-50 hover:text-red-600 text-neutral-600 text-xs font-semibold rounded-xl"
                             >
-                              Cancelar
+                              Cancelar pedido
                             </button>
                           </>
                         )}
@@ -1864,25 +2460,35 @@ export default function AdminPanel({
                               onClick={() => handleUpdateOrderStatus(order, 'cancelado')}
                               className="py-2.5 px-3 bg-neutral-100 hover:bg-red-50 hover:text-red-600 text-neutral-600 text-xs font-semibold rounded-xl"
                             >
-                              Cancelar
+                              Cancelar pedido
                             </button>
                           </>
                         )}
 
                         {order.status === 'encargado' && (
-                          <button
-                            type="button"
-                            disabled={isBusy || Boolean(order.has_unquoted_items)}
-                            onClick={() => handleUpdateOrderStatus(order, 'cobrado')}
-                            className={`flex-1 py-2.5 px-3 text-xs font-bold rounded-xl inline-flex items-center justify-center gap-1.5 shadow-sm ${
-                              order.has_unquoted_items
-                                ? 'bg-neutral-200 text-neutral-400 cursor-not-allowed'
-                                : 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                            }`}
-                          >
-                            <DollarSign className="w-4 h-4" />
-                            {isBusy ? 'Procesando...' : 'Marcar como Cobrado'}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              disabled={isBusy || Boolean(order.has_unquoted_items)}
+                              onClick={() => handleUpdateOrderStatus(order, 'cobrado')}
+                              className={`flex-1 py-2.5 px-3 text-xs font-bold rounded-xl inline-flex items-center justify-center gap-1.5 shadow-sm ${
+                                order.has_unquoted_items
+                                  ? 'bg-neutral-200 text-neutral-400 cursor-not-allowed'
+                                  : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                              }`}
+                            >
+                              <DollarSign className="w-4 h-4" />
+                              {isBusy ? 'Procesando...' : 'Marcar como Cobrado'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleUpdateOrderStatus(order, 'cancelado')}
+                              className="py-2.5 px-3 bg-neutral-100 hover:bg-red-50 hover:text-red-600 text-neutral-600 text-xs font-semibold rounded-xl"
+                            >
+                              Cancelar pedido
+                            </button>
+                          </>
                         )}
 
                         {order.status === 'cobrado' && (
@@ -2179,6 +2785,232 @@ export default function AdminPanel({
           </div>
         )}
       </div>
+
+      {/* MODAL ESCENARIO 2: MODELO AGOTADO -> GENERAR LINK PARA CLIENTE */}
+      {outOfStockModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => setOutOfStockModal(null)}
+        >
+          <div
+            className="bg-white w-full max-w-md rounded-3xl p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold text-neutral-950">
+                Modelo agotado · {formatOrderId(outOfStockModal.order.id)}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setOutOfStockModal(null)}
+                className="p-2 rounded-full bg-neutral-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {!outOfStockModal.generatedUrl ? (
+              <>
+                <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1">
+                  <p className="font-bold">
+                    Par agotado: {outOfStockModal.order.items?.[outOfStockModal.itemIndex]?.name}
+                  </p>
+                  <p>
+                    Se marcará como <code className="font-bold">outOfStock: true</code> en el
+                    pedido para que el cliente vea cuál debe cambiar por otro modelo o confirmar solo
+                    los disponibles.
+                  </p>
+                </div>
+
+                <label className="flex items-start gap-2.5 text-xs font-semibold text-neutral-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={outOfStockModal.hideProduct}
+                    onChange={(e) =>
+                      setOutOfStockModal((prev) =>
+                        prev ? { ...prev, hideProduct: e.target.checked } : null
+                      )
+                    }
+                    className="mt-0.5 accent-neutral-950 w-4 h-4 rounded"
+                  />
+                  <span>
+                    Ocultar este modelo de la tienda pública (<code className="text-[11px]">published = false</code>)
+                  </span>
+                </label>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setOutOfStockModal(null)}
+                    className="px-4 py-2.5 rounded-xl bg-neutral-100 text-neutral-700 text-xs font-bold"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyOrderId === outOfStockModal.order.id}
+                    onClick={handleConfirmOutOfStockLink}
+                    className="px-4 py-2.5 rounded-xl bg-neutral-950 hover:bg-neutral-800 text-white text-xs font-bold"
+                  >
+                    {busyOrderId === outOfStockModal.order.id
+                      ? 'Generando...'
+                      : 'Generar link de cambio'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="text-xs text-neutral-600">
+                  Enlace único generado para <strong>{outOfStockModal.order.customer_name}</strong>:
+                </p>
+                <div className="p-3 rounded-xl bg-[#F5F5F7] border border-neutral-200 text-[11px] font-mono break-all select-all">
+                  {outOfStockModal.generatedUrl}
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(outOfStockModal.generatedUrl);
+                      showToast('Link copiado al portapapeles');
+                    }}
+                    className="flex-1 py-2.5 px-3 rounded-xl bg-neutral-100 hover:bg-neutral-200 text-neutral-900 text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    Copiar link
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetItem =
+                        outOfStockModal.order.items?.[outOfStockModal.itemIndex];
+                      openWhatsAppWithText(
+                        outOfStockModal.order,
+                        buildOutOfStockLinkWhatsAppMessage({
+                          order: outOfStockModal.order,
+                          item: targetItem,
+                          editUrl: outOfStockModal.generatedUrl,
+                        })
+                      );
+                    }}
+                    className="flex-1 py-2.5 px-3 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    Enviar por WhatsApp al cliente
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL ESCENARIO 3: QUITAR PAR DEL PEDIDO */}
+      {removeItemModal && (() => {
+        const { order, itemIndex } = removeItemModal;
+        const items = Array.isArray(order.items) ? order.items : [];
+        const removedItem = items[itemIndex];
+        const isLastItem = items.length <= 1;
+        const remaining = items.filter((_, i) => i !== itemIndex);
+        const previewSummary = calculateOrderSummary(
+          remaining,
+          settings,
+          resolveOrderCouponPct(order, settings)
+        );
+        const lostDiscount = Math.max(
+          0,
+          Number(order.multi_discount || 0) - Number(previewSummary.multi_discount || 0)
+        );
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+            onClick={() => setRemoveItemModal(null)}
+          >
+            <div
+              className="bg-white w-full max-w-md rounded-3xl p-6 shadow-2xl space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-extrabold text-neutral-950">
+                  {isLastItem ? 'Último par del pedido' : 'Quitar par del pedido'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setRemoveItemModal(null)}
+                  className="p-2 rounded-full bg-neutral-100"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {isLastItem ? (
+                <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-1">
+                  <p className="font-bold">
+                    {removedItem?.name} es el único par en {formatOrderId(order.id)}.
+                  </p>
+                  <p>
+                    Si lo quitas, no quedarán pares en el pedido. ¿Deseas pasar el pedido
+                    directamente a estado <strong>Cancelado</strong>?
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2.5 text-xs">
+                  <p className="text-neutral-700">
+                    Vas a quitar <strong>{removedItem?.name}</strong> ({removedItem?.colorName},
+                    Talla {removedItem?.size}).
+                  </p>
+                  <div className="p-3 rounded-2xl bg-[#F5F5F7] space-y-1">
+                    <div className="flex justify-between">
+                      <span className="text-neutral-500">Total actual:</span>
+                      <span className="font-bold">{formatCOP(order.total)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-neutral-500">Nuevo total:</span>
+                      <span className="font-black text-neutral-950">
+                        {previewSummary.has_unquoted_items && previewSummary.subtotal === 0
+                          ? 'Por cotizar'
+                          : formatCOP(previewSummary.total)}
+                      </span>
+                    </div>
+                    {lostDiscount > 0 && (
+                      <p className="text-[11px] font-bold text-amber-800 pt-1">
+                        Nota: al quedar menos pares elegibles, pierde -{formatCOP(lostDiscount)} del
+                        descuento por compra múltiple.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setRemoveItemModal(null)}
+                  className="px-4 py-2.5 rounded-xl bg-neutral-100 text-neutral-700 text-xs font-bold"
+                >
+                  Volver
+                </button>
+                <button
+                  type="button"
+                  disabled={busyOrderId === order.id}
+                  onClick={handleConfirmRemoveItem}
+                  className={`px-4 py-2.5 rounded-xl text-white text-xs font-bold ${
+                    isLastItem
+                      ? 'bg-red-600 hover:bg-red-700'
+                      : 'bg-neutral-950 hover:bg-neutral-800'
+                  }`}
+                >
+                  {busyOrderId === order.id
+                    ? 'Actualizando...'
+                    : isLastItem
+                    ? 'Sí, pasar a Cancelado'
+                    : 'Sí, quitar par'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

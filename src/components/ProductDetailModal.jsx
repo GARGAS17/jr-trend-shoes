@@ -5,6 +5,7 @@ import {
   getProductVariants,
   getProductSizes,
   getProductReviews,
+  isVariantAvailable,
   DEFAULT_SETTINGS,
 } from '../lib/helpers.js';
 import { ShoeImage } from './BrandLogo.jsx';
@@ -33,6 +34,10 @@ export default function ProductDetailModal({
     colorHex: '#18181B',
     imageUrl: '',
   };
+
+  const activeVariantAvailable = isVariantAvailable(activeVariant);
+  const allVariantsOutOfStock =
+    variants.length > 0 && variants.every((v) => !isVariantAvailable(v));
 
   const hasPrice = product.price !== null && Number(product.price) > 0;
   const minPromoPrice = Number(settings?.promo_min_price ?? DEFAULT_SETTINGS.promo_min_price);
@@ -134,35 +139,52 @@ export default function ProductDetailModal({
                     </span>
                   </p>
                   <div className="grid grid-cols-4 gap-2">
-                    {variants.map((variant, idx) => (
-                      <button
-                        key={variant.id || idx}
-                        type="button"
-                        onClick={() => setColorIdx(idx)}
-                        className={`rounded-2xl p-1.5 bg-[#F5F5F7] border-2 transition-all flex flex-col items-center gap-1 ${
-                          colorIdx === idx
-                            ? 'border-neutral-950 bg-white shadow-sm'
-                            : 'border-transparent hover:border-neutral-300'
-                        }`}
-                      >
-                        <div className="w-full aspect-square rounded-xl overflow-hidden flex items-center justify-center bg-white/60">
-                          <ShoeImage
-                            src={variant.imageUrl}
-                            alt={variant.colorName}
-                            className="w-full h-full object-contain"
-                          />
-                        </div>
-                        <div className="flex items-center gap-1 w-full justify-center px-0.5">
-                          <span
-                            className="w-2.5 h-2.5 rounded-full border border-neutral-300 shrink-0"
-                            style={{ backgroundColor: variant.colorHex || '#18181B' }}
-                          />
-                          <span className="text-[10px] font-semibold text-neutral-700 truncate">
-                            {variant.colorName}
-                          </span>
-                        </div>
-                      </button>
-                    ))}
+                    {variants.map((variant, idx) => {
+                      const available = isVariantAvailable(variant);
+                      return (
+                        <button
+                          key={variant.id || idx}
+                          type="button"
+                          disabled={!available}
+                          onClick={() => available && setColorIdx(idx)}
+                          className={`relative rounded-2xl p-1.5 bg-[#F5F5F7] border-2 transition-all flex flex-col items-center gap-1 ${
+                            !available
+                              ? 'opacity-50 cursor-not-allowed border-transparent'
+                              : colorIdx === idx
+                              ? 'border-neutral-950 bg-white shadow-sm'
+                              : 'border-transparent hover:border-neutral-300'
+                          }`}
+                        >
+                          <div className="relative w-full aspect-square rounded-xl overflow-hidden flex items-center justify-center bg-white/60">
+                            <ShoeImage
+                              src={variant.imageUrl}
+                              alt={variant.colorName}
+                              className="w-full h-full object-contain"
+                            />
+                            {!available && (
+                              <span className="absolute inset-x-1 bottom-1 py-0.5 rounded bg-neutral-950/85 text-white text-[9px] font-bold text-center">
+                                Agotado
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1 w-full justify-center px-0.5">
+                            <span
+                              className="w-2.5 h-2.5 rounded-full border border-neutral-300 shrink-0"
+                              style={{ backgroundColor: variant.colorHex || '#18181B' }}
+                            />
+                            <span
+                              className={`text-[10px] font-semibold truncate ${
+                                !available
+                                  ? 'line-through text-neutral-400'
+                                  : 'text-neutral-700'
+                              }`}
+                            >
+                              {variant.colorName}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -236,11 +258,18 @@ export default function ProductDetailModal({
               <div className="mt-6 hidden sm:block">
                 <button
                   type="button"
+                  disabled={!activeVariantAvailable || allVariantsOutOfStock}
                   onClick={onAddToCart}
-                  className="w-full py-4 bg-neutral-950 hover:bg-neutral-800 text-white font-bold rounded-2xl text-sm flex items-center justify-center gap-2 transition-all active:scale-[0.99]"
+                  className={`w-full py-4 font-bold rounded-2xl text-sm flex items-center justify-center gap-2 transition-all ${
+                    !activeVariantAvailable || allVariantsOutOfStock
+                      ? 'bg-neutral-200 text-neutral-500 cursor-not-allowed'
+                      : 'bg-neutral-950 hover:bg-neutral-800 text-white active:scale-[0.99]'
+                  }`}
                 >
                   <ShoppingBag className="w-4 h-4" />
-                  {hasPrice
+                  {!activeVariantAvailable || allVariantsOutOfStock
+                    ? 'Color agotado temporalmente'
+                    : hasPrice
                     ? `Agregar a mi pedido · ${formatCOP(Number(product.price) * qty)}`
                     : 'Agregar a mi pedido · Consultar precio'}
                 </button>
@@ -289,11 +318,18 @@ export default function ProductDetailModal({
         <div className="sm:hidden p-4 border-t border-neutral-200 bg-white shrink-0">
           <button
             type="button"
+            disabled={!activeVariantAvailable || allVariantsOutOfStock}
             onClick={onAddToCart}
-            className="w-full py-3.5 bg-neutral-950 active:bg-neutral-800 text-white font-bold rounded-2xl text-sm flex items-center justify-center gap-2"
+            className={`w-full py-3.5 font-bold rounded-2xl text-sm flex items-center justify-center gap-2 ${
+              !activeVariantAvailable || allVariantsOutOfStock
+                ? 'bg-neutral-200 text-neutral-500 cursor-not-allowed'
+                : 'bg-neutral-950 active:bg-neutral-800 text-white'
+            }`}
           >
             <ShoppingBag className="w-4 h-4" />
-            {hasPrice
+            {!activeVariantAvailable || allVariantsOutOfStock
+              ? 'Color agotado temporalmente'
+              : hasPrice
               ? `Agregar a mi pedido · ${formatCOP(Number(product.price) * qty)}`
               : 'Agregar a mi pedido · Consultar precio'}
           </button>

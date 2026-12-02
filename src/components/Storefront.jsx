@@ -11,18 +11,22 @@ import {
   TrendingUp,
   Ruler,
   Tag,
+  AlertCircle,
 } from 'lucide-react';
-import { normalizeText } from '../lib/supabase.js';
+import { supabase, normalizeText } from '../lib/supabase.js';
 import {
   DEFAULT_SETTINGS,
   CATEGORIES,
   ALL_SIZES,
   COLOR_FILTERS,
   formatCOP,
+  formatOrderId,
   formatInstagram,
   getProductVariants,
   getProductSizes,
   getBrandDisplay,
+  isVariantAvailable,
+  getFirstAvailableVariantIndex,
 } from '../lib/helpers.js';
 import { BrandLogo, InstagramIcon, ShoeImage } from './BrandLogo.jsx';
 import ProductDetailModal from './ProductDetailModal.jsx';
@@ -33,7 +37,9 @@ const CURRENT_YEAR = new Date().getFullYear();
 
 function ProductCard({ product, onOpenDetail }) {
   const variants = getProductVariants(product);
-  const [selectedColorIdx, setSelectedColorIdx] = useState(0);
+  const [selectedColorIdx, setSelectedColorIdx] = useState(() =>
+    getFirstAvailableVariantIndex(variants)
+  );
   const activeVariant = variants[selectedColorIdx] || variants[0] || {
     id: 'default',
     colorName: 'Único',
@@ -82,21 +88,33 @@ function ProductCard({ product, onOpenDetail }) {
             className="mt-2.5 flex items-center gap-1.5 flex-wrap"
             onClick={(e) => e.stopPropagation()}
           >
-            {variants.slice(0, 5).map((col, idx) => (
-              <button
-                key={col.id || idx}
-                type="button"
-                title={col.colorName}
-                onClick={() => setSelectedColorIdx(idx)}
-                className={`w-5 h-5 rounded-full border transition-all ${
-                  selectedColorIdx === idx
-                    ? 'ring-2 ring-offset-1 ring-neutral-900 border-neutral-400 scale-105'
-                    : 'border-neutral-300 hover:scale-105'
-                }`}
-                style={{ backgroundColor: col.colorHex || '#18181B' }}
-                aria-label={`Color ${col.colorName}`}
-              />
-            ))}
+            {variants.slice(0, 5).map((col, idx) => {
+              const available = isVariantAvailable(col);
+              return (
+                <button
+                  key={col.id || idx}
+                  type="button"
+                  disabled={!available}
+                  title={available ? col.colorName : `${col.colorName} (Agotado)`}
+                  onClick={() => available && setSelectedColorIdx(idx)}
+                  className={`relative w-5 h-5 rounded-full border transition-all overflow-hidden ${
+                    !available
+                      ? 'opacity-40 cursor-not-allowed border-neutral-300'
+                      : selectedColorIdx === idx
+                      ? 'ring-2 ring-offset-1 ring-neutral-900 border-neutral-400 scale-105'
+                      : 'border-neutral-300 hover:scale-105'
+                  }`}
+                  style={{ backgroundColor: col.colorHex || '#18181B' }}
+                  aria-label={available ? `Color ${col.colorName}` : `Color ${col.colorName} agotado`}
+                >
+                  {!available && (
+                    <span className="absolute inset-0 flex items-center justify-center">
+                      <span className="w-6 h-[1.5px] bg-red-600 -rotate-45 block" />
+                    </span>
+                  )}
+                </button>
+              );
+            })}
             <span className="text-[11px] text-neutral-400 ml-1">
               {variants.length} {variants.length === 1 ? 'color' : 'colores'}
             </span>
@@ -300,6 +318,7 @@ export default function Storefront({
 
   const [cart, setCart] = useState([]);
   const [cartOpen, setCartOpen] = useState(false);
+  const [editingOrder, setEditingOrder] = useState(null);
 
   const bestsellersRef = useRef(null);
 
@@ -334,6 +353,72 @@ export default function Storefront({
     el.addEventListener('wheel', handleWheel, { passive: false });
     return () => el.removeEventListener('wheel', handleWheel);
   }, [products]);
+
+  // Modo "Actualizando pedido" desde link enviado al cliente (?editarPedido=...&token=...)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const orderIdParam = params.get('editarPedido');
+    const tokenParam = params.get('token');
+    if (!orderIdParam || !tokenParam) return;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const { data, error } = await supabase.rpc('get_order_for_edit', {
+          p_order_id: orderIdParam,
+          p_token: tokenParam,
+        });
+        if (cancelled) return;
+
+        const res = Array.isArray(data) ? data[0] : data;
+        if (error || !res?.valid || !res?.order) {
+          window.history.replaceState({}, '', window.location.pathname);
+          showToast(res?.reason || 'Este enlace para editar tu pedido ya fue usado o expiró');
+          return;
+        }
+
+        const order = res.order;
+        const orderItems = Array.isArray(order.items) ? order.items : [];
+        const availableItems = orderItems.filter((it) => !it.outOfStock);
+        const removedOutOfStockItems = orderItems.filter((it) => Boolean(it.outOfStock));
+
+        setEditingOrder({
+          id: order.id,
+          token: tokenParam,
+          customerName: order.customer_name || '',
+          couponCode: order.coupon_code || null,
+          removedOutOfStockItems,
+        });
+
+        setCart(
+          availableItems.map((it, idx) => ({
+            key: `${it.productId || 'item'}-${it.colorName || 'col'}-${it.size || 'sz'}-${idx}`,
+            productId: it.productId,
+            name: it.name,
+            brand: it.brand || '',
+            colorName: it.colorName || 'Color',
+            colorHex: it.colorHex || '#18181B',
+            imageUrl: it.imageUrl || '',
+            size: String(it.size || 'Por confirmar'),
+            qty: Number(it.qty) || 1,
+            price:
+              it.price !== null && it.price !== undefined && Number(it.price) > 0
+                ? Number(it.price)
+                : null,
+          }))
+        );
+      } catch {
+        if (!cancelled) {
+          window.history.replaceState({}, '', window.location.pathname);
+          showToast('No se pudo cargar tu pedido para editar');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
 
   const scrollBestsellers = (direction) => {
     if (!bestsellersRef.current) return;
@@ -481,9 +566,15 @@ export default function Storefront({
   );
 
   const openProductDetail = (product, colorIdx = 0) => {
+    const variants = getProductVariants(product);
+    const chosenVariant = variants[colorIdx];
+    const resolvedIdx =
+      chosenVariant && isVariantAvailable(chosenVariant)
+        ? colorIdx
+        : getFirstAvailableVariantIndex(variants);
     const sizes = getProductSizes(product);
     setActiveProduct(product);
-    setDetailColorIdx(colorIdx);
+    setDetailColorIdx(resolvedIdx);
     setDetailSize(sizes.includes('39') ? '39' : sizes[0] || null);
     setDetailQty(1);
   };
@@ -655,6 +746,35 @@ export default function Storefront({
           </div>
         </header>
       </div>
+
+      {/* BANNER MODO ACTUALIZANDO PEDIDO */}
+      {editingOrder && (
+        <div className="bg-amber-50 border-b border-amber-200 px-4 py-3">
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-amber-950">
+            <div className="flex items-start sm:items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
+              <p className="leading-snug">
+                <strong>
+                  Estás actualizando tu pedido {formatOrderId(editingOrder.id)}
+                </strong>{' '}
+                —{' '}
+                {editingOrder.removedOutOfStockItems?.length > 0
+                  ? `${editingOrder.removedOutOfStockItems
+                      .map((it) => it.name)
+                      .join(', ')} no está disponible. Elige otro par del catálogo o confirma solo los que sí tenemos.`
+                  : 'Agrega o cambia tus pares y confirma al finalizar.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCartOpen(true)}
+              className="shrink-0 self-start sm:self-center px-3.5 py-1.5 rounded-full bg-amber-900 hover:bg-amber-950 text-white font-bold"
+            >
+              Ver mi pedido ({totalCartPairs})
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* CONTENIDO PRINCIPAL */}
       <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 space-y-7 flex-1">
@@ -1011,6 +1131,11 @@ export default function Storefront({
         onUpdateQty={updateCartQty}
         onRemoveItem={removeCartItem}
         onClearCart={() => setCart([])}
+        editingOrder={editingOrder}
+        onOrderUpdated={() => {
+          setEditingOrder(null);
+          window.history.replaceState({}, '', window.location.pathname);
+        }}
         settings={settings}
         showToast={showToast}
       />

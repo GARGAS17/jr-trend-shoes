@@ -15,9 +15,11 @@ import { supabase } from '../lib/supabase.js';
 import {
   DEFAULT_SETTINGS,
   formatCOP,
+  formatOrderId,
   calculateOrderSummary,
   generateOrderId,
   buildOrderWhatsAppMessage,
+  buildUpdatedOrderWhatsAppMessage,
 } from '../lib/helpers.js';
 import { ShoeImage } from './BrandLogo.jsx';
 
@@ -28,16 +30,20 @@ export default function CartDrawer({
   onUpdateQty,
   onRemoveItem,
   onClearCart,
+  editingOrder = null,
+  onOrderUpdated = null,
   settings = DEFAULT_SETTINGS,
   showToast,
 }) {
   const [couponInput, setCouponInput] = useState('');
   const [appliedCoupon, setAppliedCoupon] = useState(null); // { code, discount_pct }
+  const [couponTouched, setCouponTouched] = useState(false);
   const [validatingCoupon, setValidatingCoupon] = useState(false);
   const [customerFullName, setCustomerFullName] = useState('');
+  const [customerNameTouched, setCustomerNameTouched] = useState(false);
   const [customerNameError, setCustomerNameError] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [lastWhatsAppLink, setLastWhatsAppLink] = useState(null); // { orderId, url }
+  const [lastWhatsAppLink, setLastWhatsAppLink] = useState(null); // { orderId, url, updated }
 
   const minPromoPrice = Number(settings?.promo_min_price ?? DEFAULT_SETTINGS.promo_min_price);
   const stepDiscount = Number(
@@ -45,9 +51,21 @@ export default function CartDrawer({
   );
   const reviewPct = Number(settings?.review_discount_pct ?? DEFAULT_SETTINGS.review_discount_pct);
 
+  const effectiveCustomerName = customerNameTouched
+    ? customerFullName
+    : editingOrder?.customerName || customerFullName;
+
+  const effectiveCoupon = useMemo(() => {
+    if (couponTouched) return appliedCoupon;
+    if (editingOrder?.couponCode) {
+      return { code: editingOrder.couponCode, discount_pct: reviewPct };
+    }
+    return appliedCoupon;
+  }, [couponTouched, appliedCoupon, editingOrder?.couponCode, reviewPct]);
+
   const summary = useMemo(
-    () => calculateOrderSummary(cart, settings, appliedCoupon?.discount_pct || 0),
-    [cart, settings, appliedCoupon]
+    () => calculateOrderSummary(cart, settings, effectiveCoupon?.discount_pct || 0),
+    [cart, settings, effectiveCoupon]
   );
 
   if (!isOpen) return null;
@@ -68,10 +86,12 @@ export default function CartDrawer({
       if (row && row.valid) {
         const discountPct = Number(row.discount_pct || reviewPct || 2);
         const resolvedCode = row.code || code;
+        setCouponTouched(true);
         setAppliedCoupon({ code: resolvedCode, discount_pct: discountPct });
         setCouponInput(resolvedCode);
         showToast(`Cupón ${resolvedCode} aplicado: ${discountPct}% OFF adicional`);
       } else {
+        setCouponTouched(true);
         setAppliedCoupon(null);
         showToast('Cupón no válido o ya utilizado');
       }
@@ -85,7 +105,7 @@ export default function CartDrawer({
   const handleSendToWhatsApp = async () => {
     if (cart.length === 0 || submitting) return;
 
-    const cleanName = customerFullName.trim();
+    const cleanName = effectiveCustomerName.trim();
     if (cleanName.length < 3) {
       setCustomerNameError(true);
       showToast('Ingresa tu nombre completo antes de enviar tu pedido');
@@ -94,7 +114,6 @@ export default function CartDrawer({
 
     setSubmitting(true);
     try {
-      const orderId = generateOrderId();
       const dbItems = cart.map((item) => ({
         productId: item.productId,
         name: item.name,
@@ -110,6 +129,54 @@ export default function CartDrawer({
             : null,
       }));
 
+      const waNumber = String(
+        settings?.whatsapp_number || DEFAULT_SETTINGS.whatsapp_number
+      ).replace(/\D/g, '');
+
+      if (editingOrder) {
+        const { data: rpcData, error: rpcErr } = await supabase.rpc('update_order_by_customer', {
+          p_order_id: editingOrder.id,
+          p_token: editingOrder.token,
+          p_items: dbItems,
+          p_subtotal: summary.subtotal,
+          p_multi_discount: summary.multi_discount,
+          p_coupon_code: effectiveCoupon ? effectiveCoupon.code : null,
+          p_coupon_discount: summary.coupon_discount,
+          p_total: summary.total,
+          p_has_unquoted_items: summary.has_unquoted_items,
+        });
+
+        if (rpcErr) throw rpcErr;
+        const resObj = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+        if (resObj && resObj.valid === false) {
+          throw new Error(resObj.reason || 'El enlace de edición expiró');
+        }
+
+        const msg = buildUpdatedOrderWhatsAppMessage({
+          orderId: editingOrder.id,
+          items: dbItems,
+          summary,
+          couponCode: effectiveCoupon?.code,
+          couponDiscountPct: effectiveCoupon?.discount_pct || 0,
+          settings,
+        });
+        const waUrl = `https://wa.me/${waNumber}?text=${encodeURIComponent(msg)}`;
+
+        setLastWhatsAppLink({ orderId: editingOrder.id, url: waUrl, updated: true });
+        onClearCart();
+        setAppliedCoupon(null);
+        setCouponTouched(false);
+        setCouponInput('');
+        setCustomerFullName('');
+        setCustomerNameTouched(false);
+        if (onOrderUpdated) onOrderUpdated();
+
+        window.open(waUrl, '_blank', 'noopener,noreferrer');
+        showToast(`Pedido ${formatOrderId(editingOrder.id)} actualizado · Abriendo WhatsApp`);
+        return;
+      }
+
+      const orderId = generateOrderId();
       const orderStatus = summary.has_unquoted_items ? 'por_cotizar' : 'por_confirmar';
 
       const { error } = await supabase.from('orders').insert({
@@ -120,7 +187,7 @@ export default function CartDrawer({
         items: dbItems,
         subtotal: summary.subtotal,
         multi_discount: summary.multi_discount,
-        coupon_code: appliedCoupon ? appliedCoupon.code : null,
+        coupon_code: effectiveCoupon ? effectiveCoupon.code : null,
         coupon_discount: summary.coupon_discount,
         total: summary.total,
         has_unquoted_items: summary.has_unquoted_items,
@@ -134,26 +201,25 @@ export default function CartDrawer({
         customerName: cleanName,
         items: dbItems,
         summary,
-        couponCode: appliedCoupon?.code,
-        couponDiscountPct: appliedCoupon?.discount_pct || 0,
+        couponCode: effectiveCoupon?.code,
+        couponDiscountPct: effectiveCoupon?.discount_pct || 0,
         settings,
       });
 
-      const waNumber = String(
-        settings?.whatsapp_number || DEFAULT_SETTINGS.whatsapp_number
-      ).replace(/\D/g, '');
       const waUrl = `https://wa.me/${waNumber}?text=${encodeURIComponent(msg)}`;
 
-      setLastWhatsAppLink({ orderId, url: waUrl });
+      setLastWhatsAppLink({ orderId, url: waUrl, updated: false });
       onClearCart();
       setAppliedCoupon(null);
+      setCouponTouched(false);
       setCouponInput('');
       setCustomerFullName('');
+      setCustomerNameTouched(false);
 
       window.open(waUrl, '_blank', 'noopener,noreferrer');
       showToast(`Pedido ${orderId} registrado · Abriendo WhatsApp`);
-    } catch {
-      showToast('No pudimos registrar el pedido. Intenta de nuevo.');
+    } catch (err) {
+      showToast(err?.message || 'No pudimos registrar el pedido. Intenta de nuevo.');
     } finally {
       setSubmitting(false);
     }
@@ -172,7 +238,9 @@ export default function CartDrawer({
         <div className="px-5 py-4 border-b border-neutral-100 flex items-center justify-between shrink-0">
           <div>
             <h2 className="text-base font-extrabold text-neutral-950">
-              Mi pedido ({summary.totalPairs})
+              {editingOrder
+                ? `Editando ${formatOrderId(editingOrder.id)} (${summary.totalPairs})`
+                : `Mi pedido (${summary.totalPairs})`}
             </h2>
             <p className="text-[11px] text-neutral-500">
               Sin pagos en línea · Confirmas directo en WhatsApp
@@ -190,6 +258,22 @@ export default function CartDrawer({
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {/* Banner modo edición dentro del carrito */}
+        {editingOrder && (
+          <div className="px-5 py-3 bg-amber-50 border-b border-amber-200 text-xs text-amber-950 shrink-0">
+            <p className="font-extrabold">
+              Estás actualizando tu pedido {formatOrderId(editingOrder.id)}
+            </p>
+            <p className="text-[11px] mt-0.5 leading-snug">
+              {editingOrder.removedOutOfStockItems?.length > 0
+                ? `${editingOrder.removedOutOfStockItems
+                    .map((it) => it.name)
+                    .join(', ')} no está disponible. Elige otro par del catálogo o confirma solo los disponibles.`
+                : 'Agrega o ajusta tus pares y confirma los cambios por WhatsApp.'}
+            </p>
+          </div>
+        )}
 
         {/* Barra de progreso dinámica del descuento por compra múltiple */}
         <div className="px-5 py-3 bg-emerald-50 border-b border-emerald-100 shrink-0">
@@ -239,7 +323,9 @@ export default function CartDrawer({
               </div>
               <div className="space-y-1">
                 <p className="text-base font-extrabold text-neutral-950">
-                  ¡Pedido {lastWhatsAppLink.orderId} creado!
+                  {lastWhatsAppLink.updated
+                    ? `¡Pedido ${formatOrderId(lastWhatsAppLink.orderId)} actualizado!`
+                    : `¡Pedido ${lastWhatsAppLink.orderId} creado!`}
                 </p>
                 <p className="text-xs text-neutral-600 max-w-xs">
                   Si WhatsApp no se abrió automáticamente en una pestaña nueva, toca el botón de
@@ -363,15 +449,16 @@ export default function CartDrawer({
                 <label className="block text-[11px] font-bold text-neutral-500 uppercase mb-1.5">
                   Cupón de reseña ({reviewPct}% OFF)
                 </label>
-                {appliedCoupon ? (
+                {effectiveCoupon ? (
                   <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs">
                     <span className="font-bold text-emerald-900 inline-flex items-center gap-1.5">
                       <Tag className="w-3.5 h-3.5" />
-                      {appliedCoupon.code} ({appliedCoupon.discount_pct}% OFF activo)
+                      {effectiveCoupon.code} ({effectiveCoupon.discount_pct}% OFF activo)
                     </span>
                     <button
                       type="button"
                       onClick={() => {
+                        setCouponTouched(true);
                         setAppliedCoupon(null);
                         setCouponInput('');
                       }}
@@ -435,7 +522,7 @@ export default function CartDrawer({
 
               {summary.coupon_discount > 0 && (
                 <div className="flex justify-between text-emerald-700 font-semibold">
-                  <span>Cupón reseña ({appliedCoupon?.discount_pct || reviewPct}%)</span>
+                  <span>Cupón reseña ({effectiveCoupon?.discount_pct || reviewPct}%)</span>
                   <span>-{formatCOP(summary.coupon_discount)}</span>
                 </div>
               )}
@@ -466,8 +553,9 @@ export default function CartDrawer({
               <input
                 type="text"
                 placeholder="Ej: Laura Sofía Martínez"
-                value={customerFullName}
+                value={effectiveCustomerName}
                 onChange={(e) => {
+                  setCustomerNameTouched(true);
                   setCustomerFullName(e.target.value);
                   if (customerNameError) setCustomerNameError(false);
                 }}
@@ -493,12 +581,14 @@ export default function CartDrawer({
               {submitting ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  Registrando pedido...
+                  {editingOrder ? 'Actualizando pedido...' : 'Registrando pedido...'}
                 </>
               ) : (
                 <>
                   <MessageCircle className="w-5 h-5" />
-                  Enviar pedido por WhatsApp
+                  {editingOrder
+                    ? 'Actualizar pedido y enviar por WhatsApp'
+                    : 'Enviar pedido por WhatsApp'}
                 </>
               )}
             </button>

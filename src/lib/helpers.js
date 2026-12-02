@@ -340,3 +340,165 @@ export function buildReviewWhatsAppMessage({
     order.id
   )}* en ${storeName}! Cuéntanos qué tal te quedaron tus zapatos respondiendo con una breve reseña y usa tu código único *${couponCode}* para obtener *${pct}% de descuento* en tu próxima compra 👟✨\n\nSíguenos en Instagram (${ig.handle}) para ver nuevos ingresos y envíos reales.`;
 }
+
+export function isVariantAvailable(variant) {
+  return variant?.available !== false;
+}
+
+export function getFirstAvailableVariantIndex(variants = []) {
+  if (!Array.isArray(variants) || variants.length === 0) return 0;
+  const idx = variants.findIndex((v) => v?.available !== false);
+  return idx >= 0 ? idx : 0;
+}
+
+export function resolveOrderCouponPct(order, settings = DEFAULT_SETTINGS) {
+  if (!order?.coupon_code) return 0;
+  const prevAfterMulti = Math.max(
+    0,
+    Number(order.subtotal || 0) - Number(order.multi_discount || 0)
+  );
+  if (prevAfterMulti > 0 && Number(order.coupon_discount || 0) > 0) {
+    return Math.round((Number(order.coupon_discount) / prevAfterMulti) * 100);
+  }
+  return Number(settings?.review_discount_pct || 2);
+}
+
+export function buildVariantChangeWhatsAppMessage({
+  order,
+  oldItem,
+  newItem,
+  settings = DEFAULT_SETTINGS,
+}) {
+  const storeName = settings?.store_name || DEFAULT_SETTINGS.store_name;
+  const lines = [
+    `Hola ${order.customer_name} 👋, actualizamos tu pedido *${formatOrderId(
+      order.id
+    )}* en ${storeName}:`,
+    '',
+    `• *${newItem.name}*`,
+    `  Antes: ${oldItem.colorName} · Talla ${oldItem.size}`,
+    `  Ahora: *${newItem.colorName}* · *Talla ${newItem.size}*`,
+    '',
+    `Total actualizado: *${
+      order.has_unquoted_items && Number(order.subtotal || 0) === 0
+        ? 'Por cotizar'
+        : formatCOP(order.total)
+    }*`,
+    '',
+    '¿Nos confirmas si te parece bien este cambio para continuar con tu pedido? 👟',
+  ];
+  return lines.join('\n');
+}
+
+export function buildOutOfStockLinkWhatsAppMessage({ order, item, editUrl }) {
+  return `Hola ${order.customer_name}, consulté con bodega y la referencia ${item.name} está agotada por el momento. Ingresa a este enlace para cambiarla por otro modelo (tus demás pares siguen guardados en tu pedido ${formatOrderId(
+    order.id
+  )}): ${editUrl}`;
+}
+
+export function buildRemovedItemWhatsAppMessage({
+  order,
+  removedItem,
+  settings = DEFAULT_SETTINGS,
+}) {
+  const storeName = settings?.store_name || DEFAULT_SETTINGS.store_name;
+  const remainingItems = Array.isArray(order?.items) ? order.items : [];
+  const lines = [
+    `Hola ${order.customer_name} 👋, quitamos *${removedItem.name}* (${removedItem.colorName}, Talla ${removedItem.size}) de tu pedido *${formatOrderId(
+      order.id
+    )}* en ${storeName}.`,
+    '',
+    '*Pares que quedan en tu pedido:*',
+    ...remainingItems.map(
+      (it, idx) =>
+        `${idx + 1}. *${it.name}* (${it.colorName}, Talla ${it.size} x${it.qty}) - ${
+          it.price ? formatCOP(Number(it.price) * Number(it.qty || 1)) : 'Por cotizar'
+        }`
+    ),
+    '',
+  ];
+
+  if (Number(order.multi_discount) > 0) {
+    lines.push(`Descuento compra múltiple: -${formatCOP(order.multi_discount)}`);
+  }
+  if (Number(order.coupon_discount) > 0) {
+    lines.push(`Cupón (${order.coupon_code}): -${formatCOP(order.coupon_discount)}`);
+  }
+
+  lines.push(
+    `*Nuevo total: ${
+      order.has_unquoted_items && Number(order.subtotal || 0) === 0
+        ? 'Por cotizar'
+        : order.has_unquoted_items
+        ? `${formatCOP(order.total)} + por cotizar`
+        : formatCOP(order.total)
+    }*`
+  );
+  lines.push('');
+  lines.push('¿Nos confirmas para seguir con el despacho? 👟');
+  return lines.join('\n');
+}
+
+export function buildUpdatedOrderWhatsAppMessage({
+  orderId,
+  items,
+  summary,
+  couponCode,
+  couponDiscountPct = 0,
+  settings = DEFAULT_SETTINGS,
+}) {
+  const pricedItems = items.filter((it) => it.price !== null && Number(it.price) > 0);
+  const unpricedItems = items.filter((it) => it.price === null || Number(it.price) <= 0);
+
+  const lines = [
+    `Hola, ya actualicé mi pedido *${formatOrderId(orderId)}* con mis nuevos pares:`,
+    '',
+  ];
+
+  if (pricedItems.length > 0) {
+    pricedItems.forEach((item, idx) => {
+      lines.push(
+        `${idx + 1}. *${item.name}* (${item.colorName || 'Color'}) - Talla ${item.size} x${item.qty} = ${formatCOP(
+          Number(item.price) * Number(item.qty)
+        )}`
+      );
+    });
+  }
+
+  if (unpricedItems.length > 0) {
+    if (pricedItems.length > 0) lines.push('');
+    lines.push('*Pares por cotizar:*');
+    unpricedItems.forEach((item, idx) => {
+      lines.push(
+        `${idx + 1}. *${item.name}* (${item.colorName || 'Color'}) - Talla ${item.size} x${item.qty} - [PRECIO POR CONFIRMAR]`
+      );
+    });
+  }
+
+  lines.push('');
+  if (pricedItems.length > 0) {
+    lines.push(`Subtotal: ${formatCOP(summary.subtotal)}`);
+    if (summary.multi_discount > 0) {
+      lines.push(`Descuento compra múltiple: -${formatCOP(summary.multi_discount)}`);
+    }
+    if (summary.coupon_discount > 0 && couponCode) {
+      lines.push(
+        `Cupón ${couponCode} (${couponDiscountPct || settings?.review_discount_pct || 2}% OFF): -${formatCOP(
+          summary.coupon_discount
+        )}`
+      );
+    }
+  }
+
+  if (summary.has_unquoted_items && pricedItems.length > 0) {
+    lines.push(
+      `*Total actualizado: ${formatCOP(summary.total)} + ${summary.unpricedPairs} par(es) por cotizar*`
+    );
+  } else if (summary.has_unquoted_items) {
+    lines.push('*Total actualizado: Por cotizar en WhatsApp*');
+  } else {
+    lines.push(`*Total actualizado: ${formatCOP(summary.total)}*`);
+  }
+
+  return lines.join('\n');
+}

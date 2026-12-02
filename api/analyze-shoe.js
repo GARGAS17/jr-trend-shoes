@@ -17,6 +17,10 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: 'Faltan variables de entorno en Vercel' });
   }
 
+  const startedAt = Date.now();
+  const hasTimeLeft = () => Date.now() - startedAt < 7500;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
   try {
     // 1. Validar sesión de administrador en Supabase
     const authCheck = await fetch(`${supabaseUrl}/auth/v1/user`, {
@@ -80,22 +84,32 @@ Devuelve SOLO un JSON válido con estas claves exactas:
       return { ok: r.ok, status: r.status, text, model: normalized };
     };
 
-    // 2. Modelos candidatos prioritarios (configurable desde GEMINI_MODEL en Vercel)
+    const RETRYABLE_STATUSES = new Set([404, 429, 500, 503]);
+    const triedModels = new Set();
+
+    // 2. Modelos candidatos (prioriza Lite por menor congestión en capa gratuita)
     const candidates = [
       process.env.GEMINI_MODEL,
-      'gemini-flash-latest',
+      'gemini-flash-lite-latest',
       'gemini-2.5-flash-lite',
+      'gemini-flash-latest',
       'gemini-3-flash-preview',
     ].filter(Boolean);
 
     let result = null;
     for (const model of candidates) {
-      result = await callModel(model);
-      if (result.ok || result.status !== 404) break;
+      if (!hasTimeLeft()) break;
+      const normalized = model.startsWith('models/') ? model : `models/${model}`;
+      if (triedModels.has(normalized)) continue;
+      triedModels.add(normalized);
+
+      result = await callModel(normalized);
+      if (result.ok) break;
+      if (!RETRYABLE_STATUSES.has(result.status)) break;
     }
 
-    // 3. Si todos devolvieron 404, autodetectar el primer modelo Flash habilitado para esta API Key
-    if (!result?.ok && result?.status === 404) {
+    // 3. Si los candidatos fallan por 404/429/503, probar otros modelos Flash habilitados
+    if (!result?.ok && RETRYABLE_STATUSES.has(result?.status) && hasTimeLeft()) {
       const listRes = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
           geminiKey
@@ -107,6 +121,7 @@ Devuelve SOLO un JSON válido con estas claves exactas:
           const name = (m.name || '').toLowerCase();
           const methods = m.supportedGenerationMethods || [];
           return (
+            !triedModels.has(m.name) &&
             methods.includes('generateContent') &&
             name.includes('flash') &&
             !name.includes('tts') &&
@@ -117,11 +132,19 @@ Devuelve SOLO un JSON válido con estas claves exactas:
           );
         });
 
-        for (const m of availableFlash) {
+        for (const m of availableFlash.slice(0, 3)) {
+          if (!hasTimeLeft()) break;
+          triedModels.add(m.name);
           result = await callModel(m.name);
           if (result.ok) break;
         }
       }
+    }
+
+    // 4. Un reintento breve si hubo pico temporal de 503/429 y aún queda tiempo
+    if (!result?.ok && (result?.status === 503 || result?.status === 429) && hasTimeLeft()) {
+      await sleep(1200);
+      result = await callModel('gemini-flash-lite-latest');
     }
 
     if (!result?.ok) {

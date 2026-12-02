@@ -21,14 +21,9 @@
 }
 .no-scrollbar {
   -ms-overflow-style: none;
-  scrollbar-width: none;
 }
 
 /* Barra de desplazamiento horizontal visible para el carrusel de Los 10 más vendidos */
-.visible-scrollbar {
-  scrollbar-width: thin;
-  scrollbar-color: #a1a1aa #f1f1f3;
-}
 .visible-scrollbar::-webkit-scrollbar {
   height: 8px;
 }
